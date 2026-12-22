@@ -7,7 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -20,6 +23,64 @@ var (
 	errUnauthorized = errors.New("unauthorized: please run 'arcanflows login'")
 	errRateLimited  = errors.New("rate limited: too many requests, please wait")
 )
+
+// APIError is a non-2xx answer from the API, with the fields the platform
+// puts in its error bodies so a command can explain it (PROPOSAL-148 S5):
+// Code is "scope_missing" when a workspace key lacks a scope (Permission names
+// it) and "workspace_key_denied" when the route is not for keys at all.
+type APIError struct {
+	Status     int
+	Code       string
+	Message    string
+	Permission string
+	Body       string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("API error %d: %s", e.Status, e.Body)
+}
+
+// Friendly is the sentence a person should read for this error.
+func (e *APIError) Friendly() string {
+	switch e.Code {
+	case "scope_missing":
+		if e.Permission != "" {
+			return fmt.Sprintf("this workspace API key lacks the scope %q — add it to the key under Settings → Workspace API keys, or use a key that has it", e.Permission)
+		}
+		return "this workspace API key lacks a scope the route needs — add it under Settings → Workspace API keys"
+	case "workspace_key_denied":
+		return "workspace API keys cannot call this route (people, roles, keys, billing and workspace settings stay with a signed-in person) — run 'arcanflows login' without --api-key"
+	}
+	if e.Message != "" {
+		return e.Message
+	}
+	var body struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal([]byte(e.Body), &body) == nil && body.Error != "" {
+		return body.Error
+	}
+	return e.Error()
+}
+
+// newAPIError reads the body of a failed response into an APIError.
+func newAPIError(resp *http.Response) *APIError {
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	e := &APIError{Status: resp.StatusCode, Body: string(raw)}
+	var body struct {
+		Error      string `json:"error"`
+		Code       string `json:"code"`
+		Message    string `json:"message"`
+		Permission string `json:"permission"`
+	}
+	if json.Unmarshal(raw, &body) == nil {
+		e.Code, e.Message, e.Permission = body.Code, body.Message, body.Permission
+		if e.Message == "" {
+			e.Message = body.Error
+		}
+	}
+	return e
+}
 
 // UserAgent identifies the CLI to the API server. The server uses the
 // "ArcanFlows-CLI/" prefix to skip browser-only protections such as the
@@ -96,15 +157,21 @@ func (c *Client) request(method, path string, body interface{}) (*http.Response,
 
 // requestContext performs an authenticated non-streaming request bound to ctx.
 func (c *Client) requestContext(ctx context.Context, method, path string, body interface{}) (*http.Response, error) {
-	return c.do(ctx, c.HTTPClient, method, path, body, true)
+	return c.do(ctx, c.HTTPClient, method, path, body, nil, true)
 }
 
 // buildRequest constructs an authenticated *http.Request. The auth header is
 // read from c.Token at build time, so a token refreshed mid-call is picked up
 // on the retry.
-func (c *Client) buildRequest(ctx context.Context, method, path string, body interface{}) (*http.Request, error) {
+func (c *Client) buildRequest(ctx context.Context, method, path string, body interface{}, headers map[string]string) (*http.Request, error) {
 	var bodyReader io.Reader
-	if body != nil {
+	contentType := "application/json"
+	switch b := body.(type) {
+	case nil:
+	case *rawBody: // multipart or other pre-encoded bodies
+		bodyReader = bytes.NewReader(b.data)
+		contentType = b.contentType
+	default:
 		data, err := json.Marshal(body)
 		if err != nil {
 			return nil, fmt.Errorf("marshal request body: %w", err)
@@ -115,20 +182,35 @@ func (c *Client) buildRequest(ctx context.Context, method, path string, body int
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("User-Agent", UserAgent)
+	c.setAuth(req)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	return req, nil
+}
+
+// rawBody carries a pre-encoded request body with its content type.
+type rawBody struct {
+	data        []byte
+	contentType string
+}
+
+// setAuth puts the credential on a request: a workspace or embed API key as
+// X-API-Key (the platform also takes it as a Bearer), else the session token.
+func (c *Client) setAuth(req *http.Request) {
 	if c.APIKey != "" {
 		req.Header.Set("X-API-Key", c.APIKey)
 	} else if c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
-	return req, nil
 }
 
 // do issues the request on the given http.Client. On a 401, if a refresh token
 // is available and allowRefresh is set, it refreshes once and retries (C15).
-func (c *Client) do(ctx context.Context, httpClient *http.Client, method, path string, body interface{}, allowRefresh bool) (*http.Response, error) {
-	req, err := c.buildRequest(ctx, method, path, body)
+func (c *Client) do(ctx context.Context, httpClient *http.Client, method, path string, body interface{}, headers map[string]string, allowRefresh bool) (*http.Response, error) {
+	req, err := c.buildRequest(ctx, method, path, body, headers)
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +222,7 @@ func (c *Client) do(ctx context.Context, httpClient *http.Client, method, path s
 		resp.Body.Close()
 		if allowRefresh && c.RefreshToken != "" && c.APIKey == "" {
 			if rerr := c.Refresh(); rerr == nil {
-				return c.do(ctx, httpClient, method, path, body, false)
+				return c.do(ctx, httpClient, method, path, body, headers, false)
 			}
 		}
 		return nil, errUnauthorized
@@ -203,8 +285,7 @@ func (c *Client) Get(path string, result interface{}) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("API error %d: %s", resp.StatusCode, string(body))
+		return newAPIError(resp)
 	}
 
 	if result != nil {
@@ -222,8 +303,7 @@ func (c *Client) Post(path string, body interface{}, result interface{}) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		respBody, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("API error %d: %s", resp.StatusCode, string(respBody))
+		return newAPIError(resp)
 	}
 
 	if result != nil {
@@ -241,8 +321,7 @@ func (c *Client) Put(path string, body interface{}, result interface{}) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		respBody, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("API error %d: %s", resp.StatusCode, string(respBody))
+		return newAPIError(resp)
 	}
 
 	if result != nil {
@@ -260,8 +339,74 @@ func (c *Client) Delete(path string) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("API error %d: %s", resp.StatusCode, string(body))
+		return newAPIError(resp)
+	}
+	return nil
+}
+
+// PostH is Post with extra request headers (an Idempotency-Key, for one).
+// It also returns the response status, so a caller can tell 202 from 200.
+func (c *Client) PostH(path string, headers map[string]string, body interface{}, result interface{}) (int, error) {
+	resp, err := c.do(context.Background(), c.HTTPClient, "POST", path, body, headers, true)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return resp.StatusCode, newAPIError(resp)
+	}
+	if result != nil {
+		return resp.StatusCode, json.NewDecoder(resp.Body).Decode(result)
+	}
+	return resp.StatusCode, nil
+}
+
+// Download GETs an API path that answers with a file and returns the bytes
+// and the file name the server gave (Content-Disposition), or "" when none.
+func (c *Client) Download(path string) (string, []byte, error) {
+	resp, err := c.request("GET", path, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return "", nil, newAPIError(resp)
+	}
+	name := ""
+	if cd := resp.Header.Get("Content-Disposition"); cd != "" {
+		if _, params, err := mime.ParseMediaType(cd); err == nil {
+			name = params["filename"]
+		}
+	}
+	const maxDownload = 500 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownload))
+	return name, data, err
+}
+
+// Upload POSTs one file as multipart field "file" and decodes the answer.
+func (c *Client) Upload(path, filename string, r io.Reader, result interface{}) error {
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	part, err := mw.CreateFormFile("file", filepath.Base(filename))
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(part, r); err != nil {
+		return err
+	}
+	if err := mw.Close(); err != nil {
+		return err
+	}
+	resp, err := c.do(context.Background(), c.HTTPClient, "POST", path, &rawBody{data: buf.Bytes(), contentType: mw.FormDataContentType()}, nil, true)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return newAPIError(resp)
+	}
+	if result != nil {
+		return json.NewDecoder(resp.Body).Decode(result)
 	}
 	return nil
 }
@@ -275,7 +420,7 @@ func (c *Client) StreamPost(path string, body interface{}) (*http.Response, erro
 // no-timeout streaming client so a long chat isn't cut off by the request
 // timeout — cancellation is via ctx instead.
 func (c *Client) StreamPostContext(ctx context.Context, path string, body interface{}) (*http.Response, error) {
-	return c.do(ctx, c.streamClient, "POST", path, body, true)
+	return c.do(ctx, c.streamClient, "POST", path, body, nil, true)
 }
 
 // Login authenticates and returns tokens.
@@ -369,9 +514,7 @@ func (c *Client) DownloadRaw(url string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if c.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.Token)
-	}
+	c.setAuth(req)
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		return nil, err

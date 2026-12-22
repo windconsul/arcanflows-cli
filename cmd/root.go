@@ -37,6 +37,8 @@ Get started:
   arcanflows login          Log in to your ArcanFlows account
   arcanflows chat           Chat with an AI agent
   arcanflows agents list    List your agents
+  arcanflows teams          Give a team of agents a goal and follow it
+  arcanflows studio         Render a Studio flow
   arcanflows repo analyze   Analyze a code repository`,
 	SilenceUsage:  true,
 	SilenceErrors: true,
@@ -45,7 +47,10 @@ Get started:
 // Execute runs the root command.
 func Execute() {
 	if err := rootCmd.Execute(); err != nil {
-		render.Error(err.Error())
+		// A platform error body carries code/message/permission: say it in
+		// one sentence (a workspace key lacking a scope, a key on a route
+		// that is not for keys) instead of the raw JSON (PROPOSAL-148 S5).
+		render.Error(friendly(err).Error())
 		os.Exit(1)
 	}
 }

@@ -52,30 +52,38 @@ func runLogin(cmd *cobra.Command, args []string) error {
 	render.Header("ArcanFlows Login", server)
 
 	if apiKey != "" {
-		// API key auth
+		// A workspace API key (wsk_…, PROPOSAL-148): the key is the workspace,
+		// its scopes say what it may do. /permissions/me answers for every
+		// valid key, whatever its scopes, so it is the check.
 		client := api.NewClientWithToken(server, "", apiKey)
-		// Verify the key works by making a test request
-		agents, err := client.ListAgents()
-		if err != nil {
-			return fmt.Errorf("API key validation failed: %w", err)
+		summary := ""
+		if strings.HasPrefix(apiKey, "wsk_") {
+			scopes, err := keyScopes(client)
+			if err != nil {
+				return fmt.Errorf("the workspace API key was not accepted: %w", friendly(err))
+			}
+			summary = fmt.Sprintf("workspace API key, %d scope(s): %s", len(scopes), truncate(strings.Join(scopes, " "), 90))
+		} else {
+			agents, err := client.ListAgents()
+			if err != nil {
+				return fmt.Errorf("API key validation failed: %w", friendly(err))
+			}
+			summary = fmt.Sprintf("API key (%d agents accessible)", len(agents))
 		}
 
-		// Save credentials
 		creds.Profiles[cfg.ActiveProfile] = config.ProfileCredentials{
 			APIKey: apiKey,
 		}
 		if err := creds.Save(); err != nil {
 			return fmt.Errorf("saving credentials: %w", err)
 		}
-
-		// Update server in config
-		if p, ok := cfg.Profiles[cfg.ActiveProfile]; ok {
-			p.Server = server
-			cfg.Profiles[cfg.ActiveProfile] = p
-		}
+		p := cfg.Profiles[cfg.ActiveProfile]
+		p.Server = server
+		p.Organization = ""
+		cfg.Profiles[cfg.ActiveProfile] = p
 		cfg.Save()
 
-		render.Success(fmt.Sprintf("Logged in with API key (%d agents accessible)", len(agents)))
+		render.Success("Logged in with " + summary)
 		return nil
 	}
 
@@ -155,17 +163,41 @@ func runWhoami(cmd *cobra.Command, args []string) error {
 	if active.Email != "" {
 		fmt.Printf("  %sUser:%s      %s\n", render.Dim, render.Reset, active.Email)
 	}
-	fmt.Printf("  %sRole:%s      %s\n", render.Dim, render.Reset, active.Role)
+	if active.Role != "" {
+		fmt.Printf("  %sRole:%s      %s\n", render.Dim, render.Reset, active.Role)
+	}
 	if profile.Organization != "" {
 		fmt.Printf("  %sOrg:%s       %s\n", render.Dim, render.Reset, profile.Organization)
 	}
 	fmt.Printf("  %sServer:%s    %s\n", render.Dim, render.Reset, profile.Server)
 	fmt.Printf("  %sProfile:%s   %s\n", render.Dim, render.Reset, cfg.ActiveProfile)
-	if active.APIKey != "" {
+	if strings.HasPrefix(active.APIKey, "wsk_") {
+		fmt.Printf("  %sAuth:%s      Workspace API key %s…\n", render.Dim, render.Reset, active.APIKey[:12])
+		if scopes, err := keyScopes(newAPIClient()); err == nil {
+			fmt.Printf("  %sScopes:%s    %s\n", render.Dim, render.Reset, strings.Join(scopes, " "))
+		}
+	} else if active.APIKey != "" {
 		fmt.Printf("  %sAuth:%s      API Key\n", render.Dim, render.Reset)
 	} else {
 		fmt.Printf("  %sAuth:%s      JWT Token\n", render.Dim, render.Reset)
 	}
 	fmt.Println()
 	return nil
+}
+
+// keyScopes asks what the current credential may do: GET /permissions/me
+// answers the permissions the caller holds — for a workspace key, the scopes
+// its creator still has. The names are what a person wants to read.
+func keyScopes(client *api.Client) ([]string, error) {
+	var perms []struct {
+		Name string `json:"name"`
+	}
+	if err := client.Get("/api/v1/permissions/me", &perms); err != nil {
+		return nil, err
+	}
+	scopes := make([]string, 0, len(perms))
+	for _, p := range perms {
+		scopes = append(scopes, p.Name)
+	}
+	return scopes, nil
 }

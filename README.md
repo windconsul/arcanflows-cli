@@ -86,15 +86,20 @@ arcanflows login
 # Enter email and password interactively
 ```
 
-### API Key
+### Workspace API key (for scripts and CI)
+
+A **workspace API key** (`wsk_…`) is the credential a program holds: it belongs to the workspace, carries **scopes** (permission names such as `agents.execute` or `studio.run`) and does what its creator can do within them. Create one under **Settings → Workspace API keys** in the console (owners and admins), tick the scopes the script needs, and copy the key — it is shown once.
 
 ```bash
-arcanflows login --api-key YOUR_API_KEY
+arcanflows login --api-key wsk_...          # checks the key and stores it for this profile
+arcanflows whoami                           # shows the key's scopes
 
-# Or via environment variable
-export ARCANFLOWS_API_KEY=your-api-key
-arcanflows chat
+# Or without storing anything (CI):
+export ARCANFLOWS_API_KEY=wsk_...
+arcanflows teams list
 ```
+
+A route the key's scopes do not cover answers with the scope it needs (`this workspace API key lacks the scope "workflows.read"`); add it to the key or use another. Keys never manage people, roles, other keys or billing — those commands need `arcanflows login` as a person.
 
 ### Server Configuration
 
@@ -281,6 +286,56 @@ arcanflows workflows run <id> --data-file input.json
 arcanflows workflows executions <id>            # View execution history
 arcanflows workflows publish <id>               # Publish a workflow
 ```
+
+### Teams
+
+A team is a manager agent, its members and a reviewer. Give it a goal and follow the goal to its delivery. Teams and goals may be named by id, id prefix, or (teams) by name.
+
+```bash
+arcanflows teams list                                   # the workspace's teams
+arcanflows teams get "Market research"                  # members, roles, tools, delegation
+arcanflows teams propose "Research a market and write a brief"   # proposed roles, nothing created
+arcanflows teams create --from "Research a market and write a brief" --budget-usd 3
+arcanflows teams create --file team.json                # the JSON POST /api/v1/teams takes
+
+arcanflows teams goal give "Market research" "Compare three CRM vendors for a 10-person team" --watch
+arcanflows teams goal watch "Market research" 3f9a --download ./out   # follow; stops on a question or the delivery
+arcanflows teams goal answer "Market research" 3f9a "HubSpot, Pipedrive and Zoho" --watch
+arcanflows teams goal approve "Market research" 3f9a 9c1d          # or: deny
+arcanflows teams goal get "Market research" 3f9a                   # tasks, verdicts, result, files
+arcanflows teams goal files "Market research" 3f9a --download ./out
+arcanflows teams goal list "Market research"
+arcanflows teams goal stop "Market research" 3f9a
+
+arcanflows teams recipes list "Market research"
+arcanflows teams recipes save "Market research" 3f9a --name "Vendor comparison" --input "vendors=the vendors to compare"
+arcanflows teams recipes run "Market research" "Vendor comparison" --input vendors="A, B, C" --watch
+```
+
+`goal watch` prints each event as it happens and stops when the team **asks a question** or **holds an action for approval** (exit 0, with the command to answer), or when the goal **completes** (exit 0: result, verdict, cost, files) — **fails** or is **stopped** (exit 1). Scopes: `agents.read`, `agents.execute`; `agents.create` to create teams.
+
+### Studio
+
+Render a Studio flow — a graph of media nodes — from the terminal, exactly once.
+
+```bash
+arcanflows studio node-types                       # the 15 node types and their config keys
+arcanflows studio quota                            # what the workspace may still render
+arcanflows studio flows list
+arcanflows studio flows create --file teaser.json  # {name, graph{nodes[{id,type:"studio",data{node_type,config}}], edges}}
+arcanflows studio flows get teaser                 # nodes and their result assets
+arcanflows studio estimate teaser                  # price before spending
+arcanflows studio run teaser --dry-run             # would it start, and why not
+arcanflows studio run teaser --watch --download ./out        # node by node, then the result URLs
+arcanflows studio run teaser --mode from_node --nodes n3 --idempotency-key teaser-v2
+arcanflows studio runs teaser                      # history with every node's result
+arcanflows studio cancel teaser
+arcanflows studio assets list --kind video
+arcanflows studio assets download 7c2e --output teaser.mp4
+arcanflows studio upload ./voice.mp3
+```
+
+`run` always sends an **Idempotency-Key** (yours, or a fresh one it prints): the same key within a day returns the run already started, so a retry never renders twice. Scopes: `studio.read`, `studio.run`.
 
 ### Data Tables
 
